@@ -1,0 +1,225 @@
+From 0103718acfb403b9404031f61c756bca4f823297 Mon Sep 17 00:00:00 2001
+From: batodesign <batodesign@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 13:42:39 +0100
+Subject: [PATCH 1/2] drm/radeon: iMac11,1 eDP/DP link workarounds
+ (experimental)
+
+Panel power via ATOM on DCE3.1, delay before eDP training, retrying
+link training, DP_VIDEO_OFF, AUX probe of the Mini DisplayPort without
+HPD. Module parameters imac_edp_delay, imac_dp_retries, imac_edp_pwr,
+imac_dp_detect. Only active on iMac11,1.
+
+---
+ drivers/gpu/drm/radeon/atombios_dp.c       | 94 ++++++++++++++++++++--
+ drivers/gpu/drm/radeon/atombios_encoders.c | 11 ++-
+ drivers/gpu/drm/radeon/radeon_connectors.c | 14 ++++
+ drivers/gpu/drm/radeon/radeon_mode.h       |  6 ++
+ 4 files changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/radeon/atombios_dp.c b/drivers/gpu/drm/radeon/atombios_dp.c
+index 3f3c360dc..a340b6f94 100644
+--- a/drivers/gpu/drm/radeon/atombios_dp.c
++++ b/drivers/gpu/drm/radeon/atombios_dp.c
+@@ -25,6 +25,10 @@
+  *          Jerome Glisse
+  */
+ 
++#include <linux/delay.h>
++#include <linux/dmi.h>
++#include <linux/moduleparam.h>
++
+ #include <drm/radeon_drm.h>
+ #include "radeon.h"
+ 
+@@ -244,6 +248,42 @@ void radeon_dp_aux_init(struct radeon_connector *radeon_connector)
+ 	radeon_connector->ddc_bus->has_aux = true;
+ }
+ 
++/***** iMac11,1 (late 2009, Mobility Radeon HD 4850, DCE3.1) workarounds *****/
++
++/*
++ * On this machine eDP link training of the 2560x1440 panel fails
++ * intermittently ("channel eq failed"), leaving the panel black with the
++ * backlight on.  macOS publishes a panel power sequence with 200 ms delays
++ * and trains the link at 4 lanes / 2.7 Gbps with the lowest swing and
++ * pre-emphasis.  These knobs give the panel time to come up, retry the
++ * whole training sequence, and power the panel through the ATOM
++ * transmitter table as on DCE4.  All of them only act on iMac11,1.
++ */
++int radeon_imac_edp_delay = 200;
++module_param_named(imac_edp_delay, radeon_imac_edp_delay, int, 0644);
++MODULE_PARM_DESC(imac_edp_delay,
++		 "iMac11,1: ms to wait for the eDP panel before link training (default 200)");
++
++int radeon_imac_dp_retries = 6;
++module_param_named(imac_dp_retries, radeon_imac_dp_retries, int, 0644);
++MODULE_PARM_DESC(imac_dp_retries,
++		 "iMac11,1: DP link training attempts before giving up (default 6)");
++
++int radeon_imac_edp_pwr = 1;
++module_param_named(imac_edp_pwr, radeon_imac_edp_pwr, int, 0644);
++MODULE_PARM_DESC(imac_edp_pwr,
++		 "iMac11,1: drive eDP panel power through the ATOM table (1 = yes, default)");
++
++int radeon_imac_dp_detect = 1;
++module_param_named(imac_dp_detect, radeon_imac_dp_detect, int, 0644);
++MODULE_PARM_DESC(imac_dp_detect,
++		 "iMac11,1: probe the Mini DisplayPort over AUX even without hotplug (1 = yes, default)");
++
++bool radeon_is_imac11_1(void)
++{
++	return dmi_match(DMI_PRODUCT_NAME, "iMac11,1");
++}
++
+ /***** general DP utility functions *****/
+ 
+ #define DP_VOLTAGE_MAX         DP_TRAIN_VOLTAGE_SWING_LEVEL_3
+@@ -841,13 +881,53 @@ void radeon_dp_link_train(struct drm_encoder *encoder,
+ 	dp_info.dp_clock = dig_connector->dp_clock;
+ 	dp_info.aux = &radeon_connector->ddc_bus->aux;
+ 
+-	if (radeon_dp_link_train_init(&dp_info))
+-		goto done;
+-	if (radeon_dp_link_train_cr(&dp_info))
+-		goto done;
+-	if (radeon_dp_link_train_ce(&dp_info))
+-		goto done;
++	if (!radeon_is_imac11_1()) {
++		if (radeon_dp_link_train_init(&dp_info))
++			goto done;
++		if (radeon_dp_link_train_cr(&dp_info))
++			goto done;
++		if (radeon_dp_link_train_ce(&dp_info))
++			goto done;
+ done:
+-	if (radeon_dp_link_train_finish(&dp_info))
++		radeon_dp_link_train_finish(&dp_info);
+ 		return;
++	}
++
++	/*
++	 * iMac11,1: training fails intermittently on both the internal panel
++	 * and the Mini DisplayPort.  Retry the whole sequence, power-cycling
++	 * the sink and backing off a little more each time.
++	 */
++	{
++		int attempts = max(radeon_imac_dp_retries, 1);
++		int attempt;
++		bool ok = false;
++
++		for (attempt = 1; attempt <= attempts; attempt++) {
++			ok = !radeon_dp_link_train_init(&dp_info) &&
++			     !radeon_dp_link_train_cr(&dp_info) &&
++			     !radeon_dp_link_train_ce(&dp_info);
++			radeon_dp_link_train_finish(&dp_info);
++			if (ok)
++				break;
++
++			DRM_INFO("iMac11,1 %s: link training attempt %d/%d failed "
++				 "(%d lanes @ %d kHz, status %*ph)\n",
++				 connector->name, attempt, attempts,
++				 dp_info.dp_lane_count, dp_info.dp_clock,
++				 DP_LINK_STATUS_SIZE, dp_info.link_status);
++
++			if (attempt == attempts)
++				break;
++			radeon_dp_set_rx_power_state(connector, DP_SET_POWER_D3);
++			msleep(20 * attempt);
++		}
++
++		if (ok && attempt > 1)
++			DRM_INFO("iMac11,1 %s: link trained on attempt %d\n",
++				 connector->name, attempt);
++		else if (!ok)
++			DRM_ERROR("iMac11,1 %s: link training failed after %d attempts\n",
++				  connector->name, attempts);
++	}
+ }
+diff --git a/drivers/gpu/drm/radeon/atombios_encoders.c b/drivers/gpu/drm/radeon/atombios_encoders.c
+index 8b3f8303a..3aab10f28 100644
+--- a/drivers/gpu/drm/radeon/atombios_encoders.c
++++ b/drivers/gpu/drm/radeon/atombios_encoders.c
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include <linux/backlight.h>
++#include <linux/delay.h>
+ #include <linux/dmi.h>
+ #include <linux/pci.h>
+ 
+@@ -1383,7 +1384,8 @@ atombios_set_edp_panel_power(struct drm_connector *connector, int action)
+ 	if (connector->connector_type != DRM_MODE_CONNECTOR_eDP)
+ 		goto done;
+ 
+-	if (!ASIC_IS_DCE4(rdev))
++	if (!ASIC_IS_DCE4(rdev) &&
++	    !(radeon_imac_edp_pwr && radeon_is_imac11_1()))
+ 		goto done;
+ 
+ 	if ((action != ATOM_TRANSMITTER_ACTION_POWER_ON) &&
+@@ -1705,6 +1707,11 @@ radeon_atom_encoder_dpms_dig(struct drm_encoder *encoder, int mode)
+ 		/* enable the transmitter */
+ 		atombios_dig_transmitter_setup(encoder, ATOM_TRANSMITTER_ACTION_ENABLE, 0, 0);
+ 		if (ENCODER_MODE_IS_DP(atombios_get_encoder_mode(encoder)) && connector) {
++			/* iMac11,1: give the eDP panel time to come up (macOS
++			 * uses a 200 ms power sequence) before training */
++			if (connector->connector_type == DRM_MODE_CONNECTOR_eDP &&
++			    radeon_is_imac11_1() && radeon_imac_edp_delay > 0)
++				msleep(radeon_imac_edp_delay);
+ 			/* DP_SET_POWER_D0 is set in radeon_dp_link_train */
+ 			radeon_dp_link_train(encoder, connector);
+ 			if (ASIC_IS_DCE4(rdev) || dmi_match(DMI_PRODUCT_NAME, "iMac11,1"))
+@@ -1724,7 +1731,7 @@ radeon_atom_encoder_dpms_dig(struct drm_encoder *encoder, int mode)
+ 	case DRM_MODE_DPMS_SUSPEND:
+ 	case DRM_MODE_DPMS_OFF:
+ 
+-		if (ASIC_IS_DCE4(rdev)) {
++		if (ASIC_IS_DCE4(rdev) || radeon_is_imac11_1()) {
+ 			if (ENCODER_MODE_IS_DP(atombios_get_encoder_mode(encoder)) && connector)
+ 				atombios_dig_encoder_setup(encoder, ATOM_ENCODER_CMD_DP_VIDEO_OFF, 0);
+ 		}
+diff --git a/drivers/gpu/drm/radeon/radeon_connectors.c b/drivers/gpu/drm/radeon/radeon_connectors.c
+index 16b048f58..353e7bfc5 100644
+--- a/drivers/gpu/drm/radeon/radeon_connectors.c
++++ b/drivers/gpu/drm/radeon/radeon_connectors.c
+@@ -1696,6 +1696,20 @@ radeon_dp_detect(struct drm_connector *connector, bool force)
+ 					ret = connector_status_connected;
+ 			}
+ 		}
++		/*
++		 * iMac11,1: active Mini DisplayPort adapters (e.g. to VGA)
++		 * are seen by macOS on this port but may not raise HPD or
++		 * report a DP sink type here.  Ask the branch device over AUX.
++		 */
++		if (ret == connector_status_disconnected &&
++		    radeon_imac_dp_detect && radeon_is_imac11_1() &&
++		    radeon_dp_getdpcd(radeon_connector)) {
++			radeon_dig_connector->dp_sink_type =
++				CONNECTOR_OBJECT_ID_DISPLAYPORT;
++			ret = connector_status_connected;
++			DRM_INFO("iMac11,1 %s: DP sink found over AUX without HPD\n",
++				 connector->name);
++		}
+ 	}
+ 
+ 	radeon_connector_update_scratch_regs(connector, ret);
+diff --git a/drivers/gpu/drm/radeon/radeon_mode.h b/drivers/gpu/drm/radeon/radeon_mode.h
+index 031a3bf6f..c15cd8dcb 100644
+--- a/drivers/gpu/drm/radeon/radeon_mode.h
++++ b/drivers/gpu/drm/radeon/radeon_mode.h
+@@ -713,6 +713,12 @@ extern void radeon_dp_set_link_config(struct drm_connector *connector,
+ extern void radeon_dp_link_train(struct drm_encoder *encoder,
+ 				 struct drm_connector *connector);
+ extern bool radeon_dp_needs_link_train(struct radeon_connector *radeon_connector);
++/* iMac11,1 (RV770/DCE3.1) workarounds, see atombios_dp.c */
++extern bool radeon_is_imac11_1(void);
++extern int radeon_imac_edp_delay;
++extern int radeon_imac_dp_retries;
++extern int radeon_imac_edp_pwr;
++extern int radeon_imac_dp_detect;
+ extern u8 radeon_dp_getsinktype(struct radeon_connector *radeon_connector);
+ extern bool radeon_dp_getdpcd(struct radeon_connector *radeon_connector);
+ extern int radeon_dp_get_panel_mode(struct drm_encoder *encoder,
+-- 
+2.43.0
+

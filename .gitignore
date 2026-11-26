@@ -1,0 +1,9 @@
+radeon/*.o
+radeon/*.ko
+radeon/*.mod
+radeon/*.mod.c
+radeon/.*.cmd
+radeon/modules.order
+radeon/Module.symvers
+radeon/*_reg_safe.h
+radeon/mkregtable
